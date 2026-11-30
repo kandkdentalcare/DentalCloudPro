@@ -646,36 +646,59 @@ export const buildMonthlyReportExcelWorkbook = async (report: MonthlyReport, met
     XLSX.utils.book_append_sheet(workbook, sheet, 'MLS Expenses');
   }
 
-  const appendGroupSheet = (name: string, title: string, categoryHeader: string, groups: MonthlyReportGroup[]) => {
+  // The Clinician sheet also prints the MLS cost the percentage commission was
+  // applied after, so the earnings column can be read against the payment it was
+  // calculated from.
+  const appendGroupSheet = (
+    name: string,
+    title: string,
+    categoryHeader: string,
+    groups: MonthlyReportGroup[],
+    withMlsDeducted = false
+  ) => {
+    const deductionCells = (value?: number) => (withMlsDeducted ? [value || 0] : []);
+    const columnCount = withMlsDeducted ? 15 : 14;
+    const lastColumn = String.fromCharCode(64 + columnCount);
+    // Contribution stays the second-to-last column, Contribution Margin the last.
+    const contributionColumn = String.fromCharCode(64 + columnCount - 2);
+    // D to the column before the margin carry money; the margin is a ratio.
+    const currencyColumns = Array.from({ length: columnCount - 4 }, (_, index) => index + 3);
+    const marginColumns = [columnCount - 1];
+    const blankTail = Array(columnCount - 1).fill('');
+    const columnWidths = [34, 13, 18, 16, 21, 19, 17, 17, 18, 16, 16, 16, 16, 14];
+    if (withMlsDeducted) columnWidths.splice(10, 0, 18);
     const groupData = groups.map(group => [
       group.name, group.treatments, group.patients, group.discount, group.production, group.payment, group.serviceCharges,
-      group.medicineSales, group.totalRevenue, group.mlsTotal, group.doctorCost, group.totalCost, group.netProfit, group.netMargin
+      group.medicineSales, group.totalRevenue, group.mlsTotal, ...deductionCells(group.commissionMaterialDeduction),
+      group.doctorCost, group.totalCost, group.netProfit, group.netMargin
     ]);
     const rows: Array<Array<string | number>> = [
-      [title, ...Array(13).fill('')],
-      [reportSubtitle(metadata), ...Array(13).fill('')],
-      ['', ...Array(13).fill('')],
-      [categoryHeader, 'Treatments', 'Distinct Patients', 'Discount', 'Treatment Production', 'Collected Payment', 'Service Charges', 'Medicine Sales', 'Total Revenue', 'MLS Total', 'Doctor Earnings (RF)', 'Direct Cost', 'Contribution', 'Contribution Margin'],
+      [title, ...blankTail],
+      [reportSubtitle(metadata), ...blankTail],
+      ['', ...blankTail],
+      [categoryHeader, 'Treatments', 'Distinct Patients', 'Discount', 'Treatment Production', 'Collected Payment', 'Service Charges', 'Medicine Sales', 'Total Revenue', 'MLS Total', ...(withMlsDeducted ? ['MLS Deducted'] : []), 'Doctor Earnings (RF)', 'Direct Cost', 'Contribution', 'Contribution Margin'],
       ...groupData,
       ['REPORT TOTAL', report.summary.treatmentCount, report.summary.patientCount, report.summary.discount, report.summary.production,
         report.summary.payment, report.summary.serviceCharges, report.summary.medicineSales, report.summary.totalRevenue,
-        report.summary.mlsTotal, report.summary.doctorCost, directCostTotal, contributionTotal,
+        report.summary.mlsTotal, ...deductionCells(report.summary.commissionMaterialDeduction),
+        report.summary.doctorCost, directCostTotal, contributionTotal,
         report.summary.totalRevenue > 0 ? contributionTotal / report.summary.totalRevenue : 0]
     ];
     const sheet: any = XLSX.utils.aoa_to_sheet(rows);
-    sheet['!merges'] = [XLSX.utils.decode_range('A1:N1'), XLSX.utils.decode_range('A2:N2')];
-    configureTableSheet(sheet, 4, groupData.length, 'N', [34, 13, 18, 16, 21, 19, 17, 17, 18, 16, 16, 16, 16, 14]);
-    setNumberFormat(XLSX, sheet, 5, 5 + groupData.length, [3, 4, 5, 6, 7, 8, 9, 10, 11, 12], currency);
-    setNumberFormat(XLSX, sheet, 5, 5 + groupData.length, [13], '0.0%');
-    styleReportBanner(XLSX, sheet, 'N');
-    styleTable(XLSX, sheet, 4, groupData.length, 5 + groupData.length, 'N', [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], [1, 2]);
-    groups.forEach((group, index) => styleProfitCell(sheet, `M${5 + index}`, group.netProfit));
-    styleProfitCell(sheet, `M${5 + groupData.length}`, contributionTotal, true);
+    sheet['!merges'] = [XLSX.utils.decode_range(`A1:${lastColumn}1`), XLSX.utils.decode_range(`A2:${lastColumn}2`)];
+    configureTableSheet(sheet, 4, groupData.length, lastColumn, columnWidths);
+    setNumberFormat(XLSX, sheet, 5, 5 + groupData.length, currencyColumns, currency);
+    setNumberFormat(XLSX, sheet, 5, 5 + groupData.length, marginColumns, '0.0%');
+    styleReportBanner(XLSX, sheet, lastColumn);
+    styleTable(XLSX, sheet, 4, groupData.length, 5 + groupData.length, lastColumn,
+      Array.from({ length: columnCount - 1 }, (_, index) => index + 1), [1, 2]);
+    groups.forEach((group, index) => styleProfitCell(sheet, `${contributionColumn}${5 + index}`, group.netProfit));
+    styleProfitCell(sheet, `${contributionColumn}${5 + groupData.length}`, contributionTotal, true);
     XLSX.utils.book_append_sheet(workbook, sheet, name);
   };
 
   appendGroupSheet('By Treatment', 'TREATMENT PERFORMANCE', 'Treatment Category', report.byTreatment);
-  appendGroupSheet('By Clinician', 'CLINICIAN PERFORMANCE', 'Clinician', report.byDoctor);
+  appendGroupSheet('By Clinician', 'CLINICIAN PERFORMANCE', 'Clinician', report.byDoctor, true);
   appendGroupSheet('By Patient Type', 'PATIENT TYPE PERFORMANCE', 'Patient Type', report.byPatientType);
   const expenseRows = (report.expenses || []).map(expense => [expense.date, expense.category, expense.description, expense.amount]);
   const expenseSheet: any = XLSX.utils.aoa_to_sheet([

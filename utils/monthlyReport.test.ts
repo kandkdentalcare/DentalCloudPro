@@ -479,6 +479,35 @@ describe('monthly report', () => {
     expect(report.byDoctor).toEqual([expect.objectContaining({ name: 'Doctor One', doctorCost: 0, totalCost: 0 })]);
   });
 
+  it('keeps only the MLS of this period payments in the clinician deducted total', () => {
+    const report = buildMonthlyReport({
+      records: [record({ doctor_id: 'doctor-1', cost: 1000, date: '2026-10-05' })],
+      payments: [payment({ amount: 1000, clearedAmount: 1000, remainingBalance: 0, date: '2026-10-05' })],
+      costSummaries: {},
+      dateFrom: '2026-10-01',
+      dateTo: '2026-10-31',
+      doctorCommissions: [
+        // 100% of the 800 left after the ledger recovered the 200 material cost.
+        { treatmentId: 'treatment-1', paymentId: 'payment-1', doctorId: 'doctor-1', doctorName: 'Doctor One',
+          patientId: 'patient-1', paymentDate: '2026-10-05', materialDeduction: 200, earnings: 800 },
+        // Balance of a September treatment collected in the period: its own 40
+        // deduction belongs to that treatment, so it never joins the column that
+        // pairs with Collected Payment.
+        { treatmentId: 'treatment-0', paymentId: 'payment-2', doctorId: 'doctor-1', doctorName: 'Doctor One',
+          patientId: 'patient-9', paymentDate: '2026-10-20', materialDeduction: 40, earnings: 460 }
+      ]
+    });
+
+    const clinician = report.byDoctor[0];
+    expect(clinician).toMatchObject({
+      name: 'Doctor One', payment: 1000, doctorCost: 1260, commissionMaterialDeduction: 200
+    });
+    expect(report.summary).toMatchObject({ doctorCost: 1260, commissionMaterialDeduction: 200 });
+    // The deducted column pairs with Collected Payment, so the row rebuilds as
+    // (payment - MLS deducted) x rate + commission on earlier treatments.
+    expect(clinician.doctorCost).toBe(clinician.payment - 200 + 460);
+  });
+
   it('builds ranked analysis groups and safe filenames', () => {
     const report = buildMonthlyReport({ records: [record(), record({ id: 'treatment-2', patient_id: 'patient-2', cost: 200 })], payments: [], costSummaries: {} });
     expect(report.byTreatment[0]).toMatchObject({ name: 'Crown', treatments: 2, patients: 2, production: 300 });

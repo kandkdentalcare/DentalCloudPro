@@ -88,8 +88,34 @@ describe('monthly report Excel workbook', () => {
     expect(detail.X6.v).toBe(-7);
     expect(detail.V7.v).toBe(dated.summary.doctorCost);
     expect(detail.X7.v).toBe(dated.summary.netProfit);
-    expect(workbook.Sheets['By Clinician'].K5.v).toBe(22);
-    expect(workbook.Sheets['By Clinician'].K6.v).toBe(22);
+    expect(workbook.Sheets['By Clinician'].L5.v).toBe(22);
+    expect(workbook.Sheets['By Clinician'].L6.v).toBe(22);
+  });
+
+  it('prints the MLS deducted before the clinician percentage next to MLS Total', async () => {
+    const dated = buildMonthlyReport({
+      records: [{ id: 'treatment-1', location_id: 'loc', patient_id: 'patient-1', patient_name: 'Aye Aye',
+        doctor_name: 'Doctor One', teeth: [], description: 'Crown', cost: 1000, date: '2026-07-10' }],
+      payments: [], costSummaries: {}, dateFrom: metadata.dateFrom, dateTo: metadata.dateTo, costItems: [],
+      doctorCommissions: [
+        // 100% of the 800 left after the ledger recovered the 200 material cost.
+        { treatmentId: 'treatment-1', paymentId: 'payment-1', doctorId: 'doctor-1', doctorName: 'Doctor One',
+          patientId: 'patient-1', paymentDate: '2026-07-10', materialDeduction: 200, earnings: 800 },
+        // Balance of a September treatment collected in July: its own 40 deduction
+        // belongs to that treatment, so it stays out of the deducted total.
+        { treatmentId: 'treatment-0', paymentId: 'payment-2', doctorId: 'doctor-1', doctorName: 'Doctor One',
+          patientId: 'patient-9', paymentDate: '2026-07-20', materialDeduction: 40, earnings: 460 }
+      ]
+    });
+    const workbook = await buildMonthlyReportExcelWorkbook(dated, metadata);
+    const clinician = workbook.Sheets['By Clinician'];
+
+    expect(clinician.K5.v).toBe(200);
+    expect(clinician.K5.z).toBe('#,##0" Ks"');
+    expect(clinician.L5.v).toBe(1260);
+    // The total row carries the report-wide deduction of this period's treatments.
+    expect(clinician.A6.v).toBe('REPORT TOTAL');
+    expect(clinician.K6.v).toBe(200);
   });
 
   it('exports PDF costs with both dates and an explicit non-duplicating cost section', () => {
@@ -244,11 +270,27 @@ describe('monthly report Excel workbook', () => {
     expect(clinician.A4.v).toBe('Clinician');
     expect(clinician.E4.v).toBe('Treatment Production');
     expect(clinician.J4.v).toBe('MLS Total');
-    expect(clinician.K4.v).toBe('Doctor Earnings (RF)');
-    expect(clinician.K5.v).toBe(20000);
-    expect(clinician.L4.v).toBe('Direct Cost');
-    expect(clinician.L5.v).toBe(35000);
+    // The Clinician sheet carries one more column than the other group sheets: the
+    // MLS the payment-dated ledger recovered before the percentage was paid.
+    expect(clinician.K4.v).toBe('MLS Deducted');
+    expect(clinician.K5.v).toBe(0);
+    expect(clinician.L4.v).toBe('Doctor Earnings (RF)');
+    expect(clinician.L5.v).toBe(20000);
+    expect(clinician.M4.v).toBe('Direct Cost');
+    expect(clinician.M5.v).toBe(35000);
+    expect(clinician.N4.v).toBe('Contribution');
+    expect(clinician.N5.v).toBe(65000);
+    expect(clinician.O4.v).toBe('Contribution Margin');
+    expect(clinician['!autofilter']).toEqual({ ref: 'A4:O5' });
+    // The banner spans all 15 columns of this sheet only: the other group sheets
+    // keep their 14 columns.
+    expect(clinician['!merges'][0].e.c).toBe(14);
+    expect(clinician['!cols']).toHaveLength(15);
+    expect(workbook.Sheets['By Treatment']['!cols']).toHaveLength(14);
     expect(clinician.A6.v).toBe('REPORT TOTAL');
+    // The other group sheets keep their 14 columns, so MLS Deducted is clinician-only.
+    expect(workbook.Sheets['By Treatment'].K4.v).toBe('Doctor Earnings (RF)');
+    expect(workbook.Sheets['By Patient Type'].K4.v).toBe('Doctor Earnings (RF)');
   });
 
   it('preserves report labels and numeric formats in the written XLSX file', async () => {
@@ -319,6 +361,7 @@ describe('monthly report Excel workbook', () => {
     expect(workbook.Sheets['Treatment Detail'].P4.v).toBe('Medicine Sales');
     expect(workbook.Sheets['Treatment Detail'].U4.v).toBe('MLS Total');
     expect(workbook.Sheets['By Clinician'].J4.v).toBe('MLS Total');
+    expect(workbook.Sheets['By Clinician'].K4.v).toBe('MLS Deducted');
     expect(workbook.Sheets['Operating Expenses'].D5.v).toBe(7000);
   });
 

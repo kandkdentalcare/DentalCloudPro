@@ -674,13 +674,15 @@ const getMonthlyReportCommissionEntries = async (
 ): Promise<MonthlyReportDoctorCommissionEntry[] | undefined> => {
   const entries: MonthlyReportDoctorCommissionEntry[] = [];
   const pageSize = 1000;
+  // The MLS deduction snapshot travels with the row so the Clinician sheet can
+  // show the cost the percentage commission was applied after.
+  const ledgerColumns = 'treatment_id, payment_id, doctor_id, patient_id, payment_date, material_deduction, earnings';
+  const baseColumns = 'treatment_id, payment_id, doctor_id, patient_id, payment_date, earnings';
   for (let offset = 0; ; offset += pageSize) {
-    const buildQuery = (withDoctorName: boolean) => {
+    const buildQuery = (columns: string) => {
       let query = supabase
         .from('doctor_commission_entries')
-        .select(withDoctorName
-          ? 'treatment_id, payment_id, doctor_id, patient_id, payment_date, earnings, doctors(name)'
-          : 'treatment_id, payment_id, doctor_id, patient_id, payment_date, earnings')
+        .select(columns)
         .gte('payment_date', dateFrom)
         .lte('payment_date', dateTo)
         .order('payment_date', { ascending: true })
@@ -690,9 +692,16 @@ const getMonthlyReportCommissionEntries = async (
       return query;
     };
 
-    let { data, error }: { data: any[] | null; error: any } = await buildQuery(true);
+    let { data, error }: { data: any[] | null; error: any } = await buildQuery(`${ledgerColumns}, doctors(name)`);
     if (error && isOptionalRelationAccessError(error, ['doctors'])) {
-      const fallback = await buildQuery(false);
+      const fallback = await buildQuery(ledgerColumns);
+      data = fallback.data;
+      error = fallback.error;
+    }
+    if (error) {
+      // A ledger installed before the deduction snapshot still loads; the
+      // Clinician sheet then shows 0 for it instead of failing the report.
+      const fallback = await buildQuery(baseColumns);
       data = fallback.data;
       error = fallback.error;
     }
@@ -713,6 +722,9 @@ const getMonthlyReportCommissionEntries = async (
       doctorName: row.doctors?.name || null,
       patientId: row.patient_id,
       paymentDate: row.payment_date,
+      materialDeduction: row.material_deduction === null || row.material_deduction === undefined
+        ? null
+        : Number(row.material_deduction),
       earnings: Number(row.earnings || 0)
     })));
     if (page.length < pageSize) break;

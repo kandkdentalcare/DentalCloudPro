@@ -46,6 +46,10 @@ export interface MonthlyReportDoctorCommissionEntry {
   // carries day precision, exactly like the Doctor dashboard range filter.
   paymentDate: string;
   earnings: number;
+  // Material, lab and special doctor cost the ledger recovered from this payment
+  // before the percentage commission was paid. A ledger installed before that
+  // snapshot column leaves it undefined, which the Clinician sheet prints as 0.
+  materialDeduction?: number | null;
 }
 
 export interface MonthlyReportData {
@@ -132,6 +136,10 @@ export interface MonthlyReportSummary {
   specialDoctorCost: number;
   mlsTotal: number;
   doctorCost: number;
+  // MLS cost recovered from this period's collected payments before the doctor
+  // percentage was applied (the Clinician sheet's "MLS Deducted" total). It is a
+  // payment-dated figure, so it differs from the treatment-dated MLS Total.
+  commissionMaterialDeduction?: number;
   operatingExpenses: number;
   totalCost: number;
   netProfit: number;
@@ -154,6 +162,11 @@ export interface MonthlyReportGroup {
   totalCost: number;
   netProfit: number;
   netMargin: number;
+  // MLS cost the payment-dated ledger recovered from this group's payments of this
+  // period's own treatments before the percentage was paid. Collections of earlier
+  // treatments keep their own deduction, so it never lands here. Only the Clinician
+  // sheet prints it.
+  commissionMaterialDeduction?: number;
 }
 
 export interface MonthlyReport {
@@ -499,20 +512,39 @@ const isInsideReportPeriod = (date: string, dateFrom?: string, dateTo?: string):
   (!dateFrom || !date || date >= dateFrom) && (!dateTo || !date || date <= dateTo)
 );
 
+interface MonthlyReportCommissionDoctor {
+  doctorName: string;
+  earnings: number;
+  patientIds: Set<string>;
+  materialDeduction: number;
+}
+
 interface MonthlyReportCommissionIndex {
   byTreatment: Map<string, number>;
-  byDoctor: Map<string, { doctorName: string; earnings: number; patientIds: Set<string> }>;
+  byDoctor: Map<string, MonthlyReportCommissionDoctor>;
   total: number;
+  // MLS recovered from this period's own treatments. A collection of an earlier
+  // treatment carries the deduction of that treatment, so it is left out here.
+  materialDeduction: number;
 }
 
 // Doctor commission follows the Doctor dashboard: it is recognised on the date
 // the payment (invoice payment, remaining balance or installment) is received,
 // not on the treatment date. The ledger rows are therefore grouped by their
 // payment date, exactly like `buildDoctorDashboardRangeSummary`.
-const buildCommissionIndex = (entries: MonthlyReportDoctorCommissionEntry[]): MonthlyReportCommissionIndex => {
+//
+// `inPeriodTreatmentIds` separates the two kinds of rows the period collects: the
+// payments of treatments dated inside the period, whose MLS deduction pairs with
+// the Clinician sheet's Collected Payment column, and the balances of earlier
+// treatments, whose deduction belongs to those treatments.
+const buildCommissionIndex = (
+  entries: MonthlyReportDoctorCommissionEntry[],
+  inPeriodTreatmentIds: Set<string>
+): MonthlyReportCommissionIndex => {
   const byTreatment = new Map<string, number>();
-  const byDoctor = new Map<string, { doctorName: string; earnings: number; patientIds: Set<string> }>();
+  const byDoctor = new Map<string, MonthlyReportCommissionDoctor>();
   let total = 0;
+  let materialDeduction = 0;
   entries.forEach((entry) => {
     const earnings = positiveMoney(entry.earnings);
     if (earnings <= 0) return;
@@ -520,13 +552,21 @@ const buildCommissionIndex = (entries: MonthlyReportDoctorCommissionEntry[]): Mo
     if (entry.treatmentId) {
       byTreatment.set(entry.treatmentId, money((byTreatment.get(entry.treatmentId) || 0) + earnings));
     }
+    // An entry without a treatment id is not one of the earlier-treatment
+    // collections the period is reconciling, so its deduction stays with it.
+    const deducted = !entry.treatmentId || inPeriodTreatmentIds.has(entry.treatmentId)
+      ? positiveMoney(entry.materialDeduction)
+      : 0;
+    materialDeduction = money(materialDeduction + deducted);
     const doctorName = entry.doctorName?.trim() || 'Unassigned';
-    const current = byDoctor.get(doctorName) || { doctorName, earnings: 0, patientIds: new Set<string>() };
+    const current = byDoctor.get(doctorName)
+      || { doctorName, earnings: 0, patientIds: new Set<string>(), materialDeduction: 0 };
     current.earnings = money(current.earnings + earnings);
+    current.materialDeduction = money(current.materialDeduction + deducted);
     if (entry.patientId) current.patientIds.add(entry.patientId);
     byDoctor.set(doctorName, current);
   });
-  return { byTreatment, byDoctor, total };
+  return { byTreatment, byDoctor, total, materialDeduction };
 };
 
 // The Clinician sheet shows the period commission of every clinician, including
@@ -537,7 +577,8 @@ const applyLedgerDoctorCommissions = (
   commission: MonthlyReportCommissionIndex
 ): MonthlyReportGroup[] => {
   const result = groups.map((group) => {
-    const doctorCost = commission.byDoctor.get(group.name)?.earnings || 0;
+    const doctor = commission.byDoctor.get(group.name);
+    const doctorCost = doctor?.earnings || 0;
     const totalCost = money(group.mlsTotal + doctorCost);
     const netProfit = money(group.totalRevenue - totalCost);
     return {
@@ -545,7 +586,8 @@ const applyLedgerDoctorCommissions = (
       doctorCost,
       totalCost,
       netProfit,
-      netMargin: group.totalRevenue > 0 ? netProfit / group.totalRevenue : 0
+      netMargin: group.totalRevenue > 0 ? netProfit / group.totalRevenue : 0,
+      commissionMaterialDeduction: doctor?.materialDeduction || 0
     };
   });
   const knownNames = new Set(result.map((group) => group.name));
@@ -567,7 +609,8 @@ const applyLedgerDoctorCommissions = (
         doctorCost: money(doctor.earnings),
         totalCost: money(doctor.earnings),
         netProfit: money(-doctor.earnings),
-        netMargin: 0
+        netMargin: 0,
+        commissionMaterialDeduction: doctor.materialDeduction
       });
     });
   return result;
@@ -681,7 +724,9 @@ export const buildMonthlyReport = (data: MonthlyReportData): MonthlyReport => {
     ? null
     : data.doctorCommissions.filter((entry) => !commissionRange
       || isCommissionEntryInDoctorDashboardRange(entry, commissionRange));
-  const commissionIndex = doctorCommissionEntries ? buildCommissionIndex(doctorCommissionEntries) : null;
+  const commissionIndex = doctorCommissionEntries
+    ? buildCommissionIndex(doctorCommissionEntries, new Set(data.records.map((record) => record.id)))
+    : null;
   // The Payments table of the report mirrors the Audit Log → Payments tab:
   // the same receipts, the same recorded date/time and the same doctor
   // commission per receipt. Only receipts shown on that tab for this period are
@@ -877,6 +922,9 @@ export const buildMonthlyReport = (data: MonthlyReportData): MonthlyReport => {
     // The report total is the period commission of the ledger, so it matches the
     // sum of the Clinician sheet and the Doctor dashboard commission figure.
     summary.doctorCost = commissionIndex.total;
+    // MLS recovered from this period's payments before the percentage was paid,
+    // printed next to MLS Total on the Clinician sheet.
+    summary.commissionMaterialDeduction = commissionIndex.materialDeduction;
     summary.totalCost = money(summary.mlsTotal + commissionIndex.total + summary.operatingExpenses);
     summary.netProfit = money(summary.totalRevenue - summary.totalCost);
     summary.netMargin = summary.totalRevenue > 0 ? summary.netProfit / summary.totalRevenue : 0;
